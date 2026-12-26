@@ -13,6 +13,10 @@ function book(listings, side) {
   return [...best].map(([steamid, v]) => ({ steamid, v })).sort((a, b) => (side === "buy" ? b.v - a.v : a.v - b.v));
 }
 
+// A new buy or sell level must show on this many of the last 5 days (HOLD_DAYS=1 turns waiting off).
+const HOLD_DAYS = Math.min(5, Math.max(1, Number(process.env.HOLD_DAYS) || 3));
+const LONE_OUTLIER = 1.25; // a lone top order this far above the next one is not followed
+
 // The buy and sell level of one day, ignoring traders whose habits make them unreliable.
 function levels(listings, label) {
   let buys = book(listings, "buy"), sells = book(listings, "sell");
@@ -20,11 +24,10 @@ function levels(listings, label) {
   if (usual.length >= 2) buys = usual;
   sells = sells.filter((s) => label(s.steamid, "sell") !== "cheap seller");
   if (sells.length > 1 && sells[0].v < sells[1].v * 0.75) sells = sells.slice(1); // lone bait
-  return {
-    buys, sells,
-    buy: buys.length ? buys[Math.min(1, buys.length - 1)].v : null, // second highest
-    sell: sells.length ? sells[0].v : null,
-  };
+  // Match the best buy, unless it is a lone order far above everyone else.
+  let top = buys[0];
+  if (buys.length > 1 && top.v > buys[1].v * LONE_OUTLIER && top.v - buys[1].v >= 9) top = buys[1]; // and at least 1 ref
+  return { buys, sells, buy: top ? top.v : null, sell: sells.length ? sells[0].v : null };
 }
 
 // 3, 4 or 5 traders in a line before going 1 scrap ahead, by how many are relevant
@@ -33,17 +36,25 @@ const lineNeeded = (relevant) => Math.min(5, Math.max(3, 3 + Math.floor((relevan
 // days: [today's listings, yesterday's, ...]
 function priceItem(days, label, traction) {
   const [today, ...past] = days.map((d) => levels(d, label));
-  if (today.sell === null) return { reason: "no sellers" };
+  let lastSell = null;
+  if (today.sell === null) {
+    const i = past.slice(0, 5).findIndex((p) => p.sell !== null);
+    if (i < 0) return { reason: "no sellers" };
+    today.sell = past[i].sell;
+    today.sells = [];
+    lastSell = i + 1;
+  }
   if (today.buy === null) return { reason: "no buyers", sell: ref(today.sell) };
   // A new level must hold 3 of the last 5 days. Drops in buy and rises in sell apply at once.
   const held = (side, now, order) => {
     const seen = [now, ...past.slice(0, 4).map((p) => p[side]).filter((v) => v !== null)].sort(order);
-    return seen[Math.min(2, seen.length - 1)];
+    return seen[Math.min(HOLD_DAYS - 1, seen.length - 1)];
   };
   let buy = Math.min(today.buy, held("buy", today.buy, (a, b) => b - a));
   let sell = Math.max(today.sell, held("sell", today.sell, (a, b) => a - b));
   const notes = [buy < today.buy ? "waiting for higher buy to hold" : "match buy"];
-  if (sell > today.sell) notes.push("waiting for lower sell to hold");
+  if (lastSell) notes.push("no live sellers, using the sell level from " + lastSell + "d ago");
+  else if (sell > today.sell) notes.push("waiting for lower sell to hold");
 
   const minProfit = (s) => (traction === "popular" ? 3 : Math.ceil(s * (traction === "slow" ? 0.25 : 0.15)));
   if (buy > sell - minProfit(sell)) { buy = sell - minProfit(sell); notes[0] = "held at profit limit"; }
@@ -60,29 +71,47 @@ function priceItem(days, label, traction) {
   return { buy: ref(buy), sell: ref(sell), buyers: today.buys.length, sellers: today.sells.length, reason: notes.join("; ") };
 }
 
-// How each trader usually prices compared with everyone else on the same item and day.
+// A trader's reputation comes from how often they are a lone outlier: a buyer far above
+// everyone else (highballer), a seller far below everyone else (cheap seller), or far off
+// the pack on the other side. Leading the market alongside others is not an outlier.
 function reputations(items) {
   const t = new Map();
-  for (const days of items.values()) {
+  const get = (id) => {
+    if (!t.has(id)) t.set(id, { skus: new Set(), buys: 0, high: 0, low: 0, sells: 0, cheap: 0, dear: 0 });
+    return t.get(id);
+  };
+  for (const [sku, days] of items) {
     for (const listings of days.values()) {
-      for (const side of ["buy", "sell"]) {
-        const b = book(listings, side);
-        if (b.length < 3) continue;
-        const mid = median(b.map((x) => x.v));
-        for (const { steamid, v } of b) {
-          if (!t.has(steamid)) t.set(steamid, { buy: [], sell: [] });
-          t.get(steamid)[side].push(v / mid);
-        }
+      const buys = book(listings, "buy"), sells = book(listings, "sell");
+      if (buys.length >= 3) {
+        const lone = buys[0].v > buys[1].v * LONE_OUTLIER && buys[0].v - buys[1].v >= 9;
+        const level = lone ? buys[1].v : buys[0].v; // the real market, without a lone outlier
+        buys.forEach((x, i) => {
+          const r = get(x.steamid); r.skus.add(sku); r.buys++;
+          if (lone && i === 0) r.high++;
+          else if (x.v < level * 0.6) r.low++;
+        });
+      }
+      if (sells.length >= 3) {
+        const lone = sells[0].v < sells[1].v * 0.75;
+        const level = lone ? sells[1].v : sells[0].v;
+        sells.forEach((x, i) => {
+          const r = get(x.steamid); r.skus.add(sku); r.sells++;
+          if (lone && i === 0) r.cheap++;
+          else if (x.v > level * 1.5) r.dear++;
+        });
       }
     }
   }
-  const avg = (a) => (a.length >= 8 ? a.reduce((x, y) => x + y, 0) / a.length : null);
   const out = new Map();
-  for (const [steamid, x] of t) {
-    const buy = avg(x.buy), sell = avg(x.sell);
-    const buyLabel = buy === null ? "" : buy > 1.2 ? "highballer" : buy < 0.7 ? "lowballer" : "";
-    const sellLabel = sell === null ? "" : sell < 0.8 ? "cheap seller" : sell > 1.3 ? "overpricer" : "";
-    out.set(steamid, { steamid, buy_ratio: buy, sell_ratio: sell, listings: x.buy.length + x.sell.length, buyLabel, sellLabel });
+  for (const [steamid, r] of t) {
+    if (r.skus.size < 3) continue; // one listing seen on many days is not a reputation
+    const buyLabel = r.buys >= 8 && r.high / r.buys >= 0.4 ? "highballer" : r.buys >= 8 && r.low / r.buys >= 0.8 ? "lowballer" : "";
+    const sellLabel = r.sells >= 8 && r.cheap / r.sells >= 0.4 ? "cheap seller" : r.sells >= 8 && r.dear / r.sells >= 0.8 ? "overpricer" : "";
+    out.set(steamid, {
+      steamid, items: r.skus.size, buyLabel, sellLabel,
+      high_share: r.buys ? r.high / r.buys : null, cheap_share: r.sells ? r.cheap / r.sells : null,
+    });
   }
   return out;
 }
@@ -93,13 +122,17 @@ async function init(pool) {
       PRIMARY KEY (sku, steamid, intent, day));
     CREATE TABLE IF NOT EXISTS pricer_prices (sku text PRIMARY KEY, buy real, sell real, buyers int, sellers int,
       buys_per_day real, sells_per_day real, history_days int, reason text, updated_at timestamptz);
-    CREATE TABLE IF NOT EXISTS pricer_traders (steamid text PRIMARY KEY, buy_ratio real, sell_ratio real,
-      listings int, label text);`);
+    DROP TABLE IF EXISTS pricer_traders;
+    CREATE TABLE pricer_traders (steamid text PRIMARY KEY, items int, high_share real, cheap_share real, label text);`);
 }
 
 async function run(pool, keyRef, own, stats) {
   // copy today's listings into history inside the database, so nothing is sent back and forth
-  await pool.query(`
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("DELETE FROM pricer_seen WHERE day = current_date"); // today = live listings only
+    await client.query(`
     INSERT INTO pricer_seen
     SELECT DISTINCT ON (sku, data->>'steamid', data->>'intent')
       sku, data->>'steamid', data->>'intent', current_date, data->'currencies'
@@ -110,6 +143,13 @@ async function run(pool, keyRef, own, stats) {
       (CASE WHEN data->>'intent' = 'buy' THEN -1 ELSE 1 END) *
       (coalesce((data->'currencies'->>'keys')::real, 0) * $1::real + coalesce((data->'currencies'->>'metal')::real, 0))
     ON CONFLICT (sku, steamid, intent, day) DO UPDATE SET c = EXCLUDED.c`, [keyRef]);
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
   await pool.query("DELETE FROM pricer_seen WHERE day <= current_date - 14");
 
   const r = await pool.query("SELECT sku, steamid, intent, current_date - day AS age, c FROM pricer_seen");
@@ -145,10 +185,10 @@ async function run(pool, keyRef, own, stats) {
   const traders = [...rep.values()].filter((t) => t.buyLabel || t.sellLabel)
     .map((t) => ({ ...t, label: [t.buyLabel, t.sellLabel].filter(Boolean).join(", ") }));
   await pool.query("DELETE FROM pricer_traders");
-  await pool.query(`INSERT INTO pricer_traders SELECT steamid, buy_ratio, sell_ratio, listings, label
-    FROM jsonb_to_recordset($1::jsonb) AS t(steamid text, buy_ratio real, sell_ratio real, listings int, label text)`,
+  await pool.query(`INSERT INTO pricer_traders SELECT steamid, items, high_share, cheap_share, label
+    FROM jsonb_to_recordset($1::jsonb) AS t(steamid text, items int, high_share real, cheap_share real, label text)`,
     [JSON.stringify(traders)]);
   return prices.length;
 }
 
-module.exports = { init, run, priceItem };
+module.exports = { init, run, priceItem, reputations, levels };

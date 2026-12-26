@@ -15,7 +15,7 @@ const POPULAR_PER_DAY = 2, MIN_POPULAR = 0.33, MIN_OTHER = 1, READY_DAYS = 7;
 const url = new URL(env.DATABASE_URL);
 if (url.searchParams.get("sslmode") === "require") url.searchParams.set("uselibpqcompat", "true");
 const pool = new Pool({ connectionString: url.toString(), max: 2 });
-pool.on("error", (e) => console.error("db", e.message));
+pool.on("error", (e) => console.error("error:", e.message));
 
 let watched = new Set();
 const live = new Map();     // listing id -> listing
@@ -33,12 +33,34 @@ function stockOf(details) {
   return m ? Number(m[1]) : null;
 }
 
+// The socket only sends changes, so the existing book is loaded from the proxy's table.
+// Snapshot rows have no listing id, so they get a made-up one: trader + item + side (+ copy).
+const synth = (steamid, sku, side, item) => "fp|" + steamid + "|" + sku + "|" + side + "|" + (side === "sell" ? item : "");
+
+async function seedLive() {
+  const r = await pool.query(`SELECT sku, data->>'id' id, data->>'steamid' steamid, data->>'intent' side,
+    data->>'price' ref, data->'item'->>'id' item, data->>'details' details
+    FROM proxy_listings WHERE data->>'steamid' IS NOT NULL`);
+  const now = Date.now(), inDb = new Set();
+  for (const x of r.rows) {
+    if (!watched.has(x.sku) || OWN.has(x.steamid) || (x.side !== "buy" && x.side !== "sell")) continue;
+    const id = x.id || synth(x.steamid, x.sku, x.side, x.item || "");
+    inDb.add(id);
+    if (live.has(id) || gone.has(id)) continue;
+    live.set(id, { id, sku: x.sku, steamid: x.steamid, side: x.side, ref: Number(x.ref) || 0, item: x.item || "", stock: stockOf(x.details), seen: now, counted: 0 });
+  }
+  // what the proxy no longer has is gone, unless it changed in the last 15 minutes (not saved yet)
+  for (const [id, l] of live) if (!inDb.has(id) && now - l.seen > 15 * MIN && watched.has(l.sku)) live.delete(id);
+}
+
 function onUpdate(p) {
   const sku = p.item && p.item.name, steamid = String(p.steamid), ref = p.value && p.value.raw;
   if (!p.id || !watched.has(sku) || OWN.has(steamid)) return;
   const now = Date.now(), side = p.intent;
   const l = { id: p.id, sku, steamid, side, ref: Number(ref) || 0, item: String(p.item.id || ""), stock: stockOf(p.details), seen: now, counted: 0 };
   let old = live.get(p.id);
+  const made = synth(steamid, sku, side, l.item);
+  if (!old && live.has(made)) { old = live.get(made); live.delete(made); } // same listing, now with its real id
   // came back after being removed: same order (or same copy) is only a reprice
   for (const [id, g] of gone) {
     if (g.steamid !== steamid || g.sku !== sku || g.side !== side) continue;
@@ -63,10 +85,14 @@ function onDelete(p) {
   times.push(now);
   removals.set(steamid, times);
   if (times.length >= 5) offline.set(steamid, now + WAIT); // whole account went offline
-  const l = live.get(p.id);
+  let id = p.id, l = live.get(id);
+  if (!l && p.item) { // a snapshot listing: find it by trader and item
+    id = synth(steamid, p.item.name, p.intent, String(p.item.id || ""));
+    l = live.get(id);
+  }
   if (!l) return;
-  live.delete(p.id);
-  gone.set(p.id, { ...l, at: now });
+  live.delete(id);
+  gone.set(id, { ...l, at: now });
 }
 
 function judge() {
@@ -79,7 +105,6 @@ function judge() {
     fill(g.sku, g.side, 0.5);
     if (g.side === "buy") bought.set(g.steamid + "|" + g.sku, now + 360 * MIN);
   }
-  for (const [id, l] of live) if (now - l.seen > 2880 * MIN) live.delete(id);
   for (const [k, t] of bought) if (t < now) bought.delete(k);
   for (const [k, t] of removals) if (now - t[t.length - 1] > 2 * MIN) removals.delete(k);
 }
@@ -176,10 +201,19 @@ function connect() {
   ws.on("close", () => { clearInterval(ping); gone.clear(); setTimeout(connect, 5000); });
 }
 
+let lastKeyRef = 0;
+
 async function runPricer() {
-  const key = await (await fetch("https://pricedb.io/api/item/5021;6", { signal: AbortSignal.timeout(15000) })).json();
-  const keyRef = Number(key.sell && key.sell.metal);
-  if (!(keyRef > 20)) throw new Error("no key price");
+  let keyRef = 0;
+  try {
+    const key = await (await fetch("https://pricedb.io/api/item/5021;6", { signal: AbortSignal.timeout(15000) })).json();
+    keyRef = Number(key.sell && key.sell.metal);
+  } catch (err) {
+    console.log("key price fetch failed:", err.message);
+  }
+  if (keyRef > 20) lastKeyRef = keyRef;
+  else if (lastKeyRef) keyRef = lastKeyRef; // keep the last good one
+  else throw new Error("no key price");
   const n = await pricer.run(pool, keyRef, OWN, (name) => {
     const x = scores.get(name) || { buysPerDay: 0, sellsPerDay: 0 };
     const rate = Math.min(x.buysPerDay, x.sellsPerDay);
@@ -199,12 +233,15 @@ async function prices() {
   return { items: Object.fromEntries(r.rows.map(({ sku, ...p }) => [sku, p])) };
 }
 
-const safe = (fn) => () => fn().catch((e) => console.error("db", e.message));
+const safe = (fn) => () => fn().catch((e) => console.error("error:", e.message));
 let ticks = 0;
 async function tick() { // every 10 minutes
   await pool.query(`INSERT INTO scorer_uptime VALUES (current_date, 10)
     ON CONFLICT (day) DO UPDATE SET minutes = scorer_uptime.minutes + 10`);
-  if (++ticks % 6 === 0) await samplePrices();
+  if (++ticks % 6 === 0) {
+    await seedLive();
+    await samplePrices();
+  }
   await save();
   await recompute();
   console.log("watching", watched.size, "items,", live.size, "live listings,", days.toFixed(1), "days of data");
@@ -218,6 +255,7 @@ async function main() {
   await pricer.init(pool);
   await kits.init(pool);
   await recompute();
+  await seedLive();
   connect();
   setTimeout(safe(runPricer), MIN);
   setInterval(safe(runPricer), 60 * MIN);
